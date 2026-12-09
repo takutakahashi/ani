@@ -18,6 +18,19 @@ return
     return_debug_response: return request details instead of response_text (true or false)
   Example: return(code=429, latency=500ms, retry=3, response_text="Try again")`;
 
+export function createFunctionHelp(commandIds: string[]): string {
+  const commands = commandIds.length === 0 ? "    (none configured)" : commandIds.map((id) => `    ${id}`).join("\n");
+  return `${FUNCTION_HELP}
+
+tool
+  Usage: tool(command-id)
+  Inputs:
+    command-id: one of the preconfigured command IDs
+  Available command IDs:
+${commands}
+  Example: tool(${commandIds[0] ?? "command-id"})`;
+}
+
 export function findEchoDirective(parts: PromptPart[]): string | undefined {
   for (let index = parts.length - 1; index >= 0; index -= 1) {
     const text = parts[index].rawText;

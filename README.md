@@ -129,9 +129,8 @@ npx wrangler r2 object put ani-openai-mock-config/active.yaml \
 - `GET /v1/models`
 - `GET /healthz`
 
-`stream: true` は現時点では未対応で、OpenAI形式の `400` を返します。サーバーはリクエスト間の
-カウンターやセッションを持ちません。TPM/RPMは集計せず、設定ルールによって `429` とrate-limit
-headersを返す方式で模擬します。
+サーバーはリクエスト間のカウンターやセッションを持ちません。TPM/RPMは集計せず、設定ルールによって
+`429` とrate-limit headersを返す方式で模擬します。
 
 実際の設定ファイルはGit管理外です。詳細な仕様は [DESIGN.md](DESIGN.md) を参照してください。
 
@@ -170,6 +169,27 @@ return(code=429, latency=100m, retry=3, response_text="OK", return_debug_respons
 ```text
 echo(この文字列をそのまま返す)
 ```
+
+設定済みコマンドを tool use として返す場合は、トップレベルの `commands` に tool名と固定inputを登録し、
+入力全体で `tool(<command-id>)` を呼び出します。ani自身はコマンドを実行しません。
+
+```yaml
+version: 1
+
+commands:
+  - id: list-files
+    tool: Bash
+    input:
+      command: ls -la
+```
+
+```text
+tool(list-files)
+```
+
+登録されていないIDや、`tool()` の引数として直接渡された任意のシェルコマンドからtool callが生成されることは
+ありません。Chat Completionsでは `tool_calls`、Responses APIでは `function_call`、Anthropic Messagesでは
+`tool_use` として返します。ストリーミング形式にも対応しています。
 
 組み込み関数にも設定ルールにも一致しない入力には、利用可能な関数と使用方法を返します。
 

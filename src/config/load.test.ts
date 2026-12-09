@@ -56,4 +56,28 @@ rules:
       ),
     ).toThrow(/invalid regex/);
   });
+
+  it("parses preconfigured commands and rejects duplicate ids", () => {
+    const parsed = parseConfig(
+      `version: 1
+commands:
+  - id: list-files
+    tool: Bash
+    input: { command: "ls -la" }
+`,
+      ".yaml",
+    );
+    expect(parsed.commands[0]).toEqual({ id: "list-files", tool: "Bash", input: { command: "ls -la" } });
+
+    expect(() =>
+      parseConfig(
+        `version: 1
+commands:
+  - { id: duplicate, tool: Bash, input: { command: pwd } }
+  - { id: duplicate, tool: Bash, input: { command: ls } }
+`,
+        ".yaml",
+      ),
+    ).toThrow(/duplicate command id/);
+  });
 });
