@@ -6,9 +6,10 @@ import {
   normalizeResponseInput,
   type PromptPart,
 } from "@/src/prompt/normalize";
-import { findEchoDirective, FUNCTION_HELP } from "@/src/prompt/echo-directive";
+import { createFunctionHelp, findEchoDirective } from "@/src/prompt/echo-directive";
 import { findReturnDirective, type ReturnDirective } from "@/src/prompt/return-directive";
-import { createPlan, type ResponsePlan } from "@/src/scenario/plan";
+import { findToolDirective } from "@/src/prompt/tool-directive";
+import { createPlan, estimateTokens, type ResponsePlan } from "@/src/scenario/plan";
 
 interface RequestBody {
   model?: unknown;
@@ -80,9 +81,19 @@ async function handleGeneration(request: Request, endpoint: Endpoint): Promise<R
     const plan = createPlan(config, rule, body.model, parts);
     const directive = findReturnDirective(parts);
     const echoText = findEchoDirective(parts);
+    const commandId = findToolDirective(parts);
     if (echoText !== undefined) applyResponseText(plan, echoText);
-    else if (directive !== undefined) applyReturnDirective(plan, directive, request, body);
-    else if (rule === undefined) applyResponseText(plan, FUNCTION_HELP);
+    else if (commandId !== undefined) {
+      const command = config.commands.find((candidate) => candidate.id === commandId);
+      if (command === undefined) {
+        applyResponseText(plan, `Unknown command id: ${commandId}\n\n${createFunctionHelp(config.commands.map(({ id }) => id))}`);
+      } else {
+        plan.command = command;
+        plan.text = "";
+        plan.outputTokens = estimateTokens(JSON.stringify(command.input));
+      }
+    } else if (directive !== undefined) applyReturnDirective(plan, directive, request, body);
+    else if (rule === undefined) applyResponseText(plan, createFunctionHelp(config.commands.map(({ id }) => id)));
     await delay(plan.latencyMs, request.signal);
     const response = render(plan, body.model, endpoint, body.stream === true);
     logRequest(request, endpoint, body.model, plan, performance.now() - started);
@@ -98,6 +109,7 @@ async function handleGeneration(request: Request, endpoint: Endpoint): Promise<R
 }
 
 function applyResponseText(plan: ResponsePlan, text: string): void {
+  plan.command = undefined;
   plan.text = text;
   plan.outputTokens = Math.ceil([...text].length / 4);
   if (plan.error !== undefined) plan.error = { ...plan.error, message: text };
@@ -151,7 +163,7 @@ function render(plan: ResponsePlan, model: string, endpoint: Endpoint, stream: b
   const created = Math.floor(Date.now() / 1_000);
   if (endpoint === "anthropic") {
     const message = createAnthropicResponse(plan, model, `msg_${randomId()}`);
-    if (stream) return renderAnthropicStream(message, plan.text, plan.outputTokens, headers);
+    if (stream) return renderAnthropicStream(message, plan, headers);
     return json(message, { status: plan.status, headers });
   }
   if (endpoint === "chat") {
@@ -163,18 +175,21 @@ function render(plan: ResponsePlan, model: string, endpoint: Endpoint, stream: b
   const responseId = `resp_${randomId()}`;
   const messageId = `msg_${randomId()}`;
   const response = createResponsesResponse(plan, model, responseId, messageId, created);
-  if (stream) return renderResponsesStream(response, plan.text, messageId, headers);
+  if (stream) return renderResponsesStream(response, plan, messageId, headers);
   return json(response, { status: plan.status, headers });
 }
 
 function createAnthropicResponse(plan: ResponsePlan, model: string, id: string): Record<string, unknown> {
+  const content = plan.command === undefined
+    ? [{ type: "text", text: plan.text }]
+    : [{ type: "tool_use", id: `toolu_${randomId()}`, name: plan.command.tool, input: plan.command.input }];
   return {
     id,
     type: "message",
     role: "assistant",
-    content: [{ type: "text", text: plan.text }],
+    content,
     model,
-    stop_reason: "end_turn",
+    stop_reason: plan.command === undefined ? "end_turn" : "tool_use",
     stop_sequence: null,
     usage: {
       input_tokens: plan.inputTokens,
@@ -187,8 +202,7 @@ function createAnthropicResponse(plan: ResponsePlan, model: string, id: string):
 
 function renderAnthropicStream(
   message: Record<string, unknown>,
-  responseText: string,
-  outputTokens: number,
+  plan: ResponsePlan,
   headers: Headers,
 ): Response {
   const initialMessage = {
@@ -198,12 +212,33 @@ function renderAnthropicStream(
     stop_sequence: null,
     usage: { input_tokens: (message.usage as { input_tokens: number }).input_tokens, output_tokens: 0 },
   };
+  const content = (message.content as Record<string, unknown>[])[0];
+  const contentEvents = plan.command === undefined
+    ? [
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: plan.text } },
+      ]
+    : [
+        {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "tool_use", id: content.id, name: plan.command.tool, input: {} },
+        },
+        {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "input_json_delta", partial_json: JSON.stringify(plan.command.input) },
+        },
+      ];
   const events = [
     { type: "message_start", message: initialMessage },
-    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: responseText } },
+    ...contentEvents,
     { type: "content_block_stop", index: 0 },
-    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: outputTokens } },
+    {
+      type: "message_delta",
+      delta: { stop_reason: plan.command === undefined ? "end_turn" : "tool_use", stop_sequence: null },
+      usage: { output_tokens: plan.outputTokens },
+    },
     { type: "message_stop" },
   ];
   return sse(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`), headers);
@@ -214,6 +249,15 @@ function randomId(): string {
 }
 
 function createChatResponse(plan: ResponsePlan, model: string, id: string, created: number): Record<string, unknown> {
+  const message = plan.command === undefined
+    ? { role: "assistant", content: plan.text, refusal: null, annotations: [] }
+    : {
+        role: "assistant",
+        content: null,
+        refusal: null,
+        annotations: [],
+        tool_calls: [createChatToolCall(plan)],
+      };
   return {
     id,
     object: "chat.completion",
@@ -222,9 +266,9 @@ function createChatResponse(plan: ResponsePlan, model: string, id: string, creat
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content: plan.text, refusal: null, annotations: [] },
+        message,
         logprobs: null,
-        finish_reason: "stop",
+        finish_reason: plan.command === undefined ? "stop" : "tool_calls",
       },
     ],
     usage: {
@@ -253,8 +297,12 @@ function createResponsesResponse(
     instructions: null,
     max_output_tokens: null,
     model,
-    output: [createOutputMessage(messageId, plan.text, "completed")],
-    output_text: plan.text,
+    output: [
+      plan.command === undefined
+        ? createOutputMessage(messageId, plan.text, "completed")
+        : createFunctionCall(plan, messageId, "completed"),
+    ],
+    output_text: plan.command === undefined ? plan.text : "",
     parallel_tool_calls: true,
     previous_response_id: null,
     reasoning: { effort: null, summary: null },
@@ -289,32 +337,69 @@ function createOutputMessage(id: string, text: string, status: "in_progress" | "
 
 function renderChatStream(plan: ResponsePlan, model: string, id: string, created: number, headers: Headers): Response {
   const base = { id, object: "chat.completion.chunk", created, model };
-  const chunks = [
-    { ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, logprobs: null, finish_reason: null }] },
-    { ...base, choices: [{ index: 0, delta: { content: plan.text }, logprobs: null, finish_reason: null }] },
-    { ...base, choices: [{ index: 0, delta: {}, logprobs: null, finish_reason: "stop" }] },
-  ];
+  const chunks = plan.command === undefined
+    ? [
+        { ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, logprobs: null, finish_reason: null }] },
+        { ...base, choices: [{ index: 0, delta: { content: plan.text }, logprobs: null, finish_reason: null }] },
+        { ...base, choices: [{ index: 0, delta: {}, logprobs: null, finish_reason: "stop" }] },
+      ]
+    : [
+        { ...base, choices: [{ index: 0, delta: { role: "assistant", content: null }, logprobs: null, finish_reason: null }] },
+        {
+          ...base,
+          choices: [{
+            index: 0,
+            delta: { tool_calls: [{ index: 0, ...createChatToolCall(plan) }] },
+            logprobs: null,
+            finish_reason: null,
+          }],
+        },
+        { ...base, choices: [{ index: 0, delta: {}, logprobs: null, finish_reason: "tool_calls" }] },
+      ];
   return sse([...chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`), "data: [DONE]\n\n"], headers);
 }
 
 function renderResponsesStream(
   response: Record<string, unknown>,
-  text: string,
+  plan: ResponsePlan,
   messageId: string,
   headers: Headers,
 ): Response {
+  const text = plan.text;
   const initialResponse = { ...response, completed_at: null, status: "in_progress", output: [], output_text: "", usage: null };
-  const pendingMessage = createOutputMessage(messageId, "", "in_progress");
-  const completedMessage = createOutputMessage(messageId, text, "completed");
+  const pendingMessage = plan.command === undefined
+    ? createOutputMessage(messageId, "", "in_progress")
+    : createFunctionCall(plan, messageId, "in_progress");
+  const completedMessage = plan.command === undefined
+    ? createOutputMessage(messageId, text, "completed")
+    : createFunctionCall(plan, messageId, "completed");
   const emptyPart = { type: "output_text", text: "", annotations: [], logprobs: [] };
   const completedPart = { ...emptyPart, text };
+  const itemEvents = plan.command === undefined
+    ? [
+        { type: "response.content_part.added", item_id: messageId, output_index: 0, content_index: 0, part: emptyPart },
+        { type: "response.output_text.delta", item_id: messageId, output_index: 0, content_index: 0, delta: text, logprobs: [] },
+        { type: "response.output_text.done", item_id: messageId, output_index: 0, content_index: 0, text, logprobs: [] },
+        { type: "response.content_part.done", item_id: messageId, output_index: 0, content_index: 0, part: completedPart },
+      ]
+    : [
+        {
+          type: "response.function_call_arguments.delta",
+          item_id: messageId,
+          output_index: 0,
+          delta: JSON.stringify(plan.command.input),
+        },
+        {
+          type: "response.function_call_arguments.done",
+          item_id: messageId,
+          output_index: 0,
+          arguments: JSON.stringify(plan.command.input),
+        },
+      ];
   const events = [
     { type: "response.created", response: initialResponse },
     { type: "response.output_item.added", output_index: 0, item: pendingMessage },
-    { type: "response.content_part.added", item_id: messageId, output_index: 0, content_index: 0, part: emptyPart },
-    { type: "response.output_text.delta", item_id: messageId, output_index: 0, content_index: 0, delta: text, logprobs: [] },
-    { type: "response.output_text.done", item_id: messageId, output_index: 0, content_index: 0, text, logprobs: [] },
-    { type: "response.content_part.done", item_id: messageId, output_index: 0, content_index: 0, part: completedPart },
+    ...itemEvents,
     { type: "response.output_item.done", output_index: 0, item: completedMessage },
     { type: "response.completed", response },
   ];
@@ -325,6 +410,31 @@ function renderResponsesStream(
     }),
     headers,
   );
+}
+
+function createChatToolCall(plan: ResponsePlan): Record<string, unknown> {
+  if (plan.command === undefined) throw new Error("command is required");
+  return {
+    id: `call_${randomId()}`,
+    type: "function",
+    function: { name: plan.command.tool, arguments: JSON.stringify(plan.command.input) },
+  };
+}
+
+function createFunctionCall(
+  plan: ResponsePlan,
+  id: string,
+  status: "in_progress" | "completed",
+): Record<string, unknown> {
+  if (plan.command === undefined) throw new Error("command is required");
+  return {
+    id,
+    type: "function_call",
+    status,
+    arguments: status === "completed" ? JSON.stringify(plan.command.input) : "",
+    call_id: `call_${id.slice(4)}`,
+    name: plan.command.tool,
+  };
 }
 
 function sse(events: string[], headers: Headers): Response {

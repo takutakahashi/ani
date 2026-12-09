@@ -1,4 +1,4 @@
-import type { AniConfig, LatencySpec, ResponseSpec, Rule } from "@/src/config/schema";
+import type { AniConfig, Command, LatencySpec, ResponseSpec, Rule } from "@/src/config/schema";
 import type { PromptPart } from "@/src/prompt/normalize";
 
 export interface ResponsePlan {
@@ -8,6 +8,7 @@ export interface ResponsePlan {
   text: string;
   inputTokens: number;
   outputTokens: number;
+  command?: Command;
   error?: { type: string; code: string | null; message: string; param: string | null };
   ruleId?: string;
 }

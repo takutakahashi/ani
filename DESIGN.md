@@ -27,7 +27,7 @@
 ### MVP 後
 
 - SSE ストリーミング
-- function/tool call、structured output
+- structured output
 - 設定の hot reload
 - Embeddings API
 
@@ -78,6 +78,12 @@ Workers版は `503 config_unavailable` を返す。書き込みAPI、定期更�
 
 ```yaml
 version: 1
+
+commands:
+  - id: list-files
+    tool: Bash
+    input:
+      command: ls -la
 
 server:
   api_key: "test-key"       # 省略時は Authorization を検証しない
@@ -233,6 +239,18 @@ retry-after
 候補から `weight / sum(weights)` で選ぶ。`server.seed` 指定時も並列実行順による揺れを避けるため、
 乱数はグローバル列ではなく、指定された seed とリクエスト内容の hash から生成する。
 同一 seed・同一リクエストは常に同じ結果になる。完全なランダム性が必要なら seed を省略する。
+
+### tool use
+
+tool useはトップレベルの `commands` に登録した固定inputだけを対象とする。入力全体が
+`tool(<command-id>)` のとき、対応するコマンドをAPI固有のtool callとして返す。未登録ID、空のID、
+入れ子の関数、前後に別の文字列がある入力はtool useとして扱わない。aniプロセス自身はコマンドを実行しない。
+
+- Chat Completions: assistant messageの `tool_calls` と `finish_reason: tool_calls`
+- Responses API: outputの `function_call`
+- Anthropic Messages: contentの `tool_use` と `stop_reason: tool_use`
+
+各APIのSSEストリーミングでも、引数をそれぞれのdelta eventとして返す。
 
 ## 7. OpenAI 互換レスポンス
 

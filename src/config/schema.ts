@@ -36,6 +36,14 @@ const errorSchema = z
   })
   .strict();
 
+const commandSchema = z
+  .object({
+    id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
+    tool: z.string().max(64).regex(/^[A-Za-z0-9_-]+$/),
+    input: z.record(z.string(), z.unknown()),
+  })
+  .strict();
+
 const responseSchema = z
   .object({
     status: z.number().int().min(100).max(599).default(200),
@@ -108,6 +116,7 @@ const ruleSchema = z
 export const configSchema = z
   .object({
     version: z.literal(1),
+    commands: z.array(commandSchema).default([]),
     server: z
       .object({
         api_key: z.string().min(1).optional(),
@@ -129,6 +138,13 @@ export const configSchema = z
   .strict()
   .superRefine((value, context) => {
     const ids = new Set<string>();
+    const commandIds = new Set<string>();
+    for (const [index, command] of value.commands.entries()) {
+      if (commandIds.has(command.id)) {
+        context.addIssue({ code: "custom", path: ["commands", index, "id"], message: "duplicate command id" });
+      }
+      commandIds.add(command.id);
+    }
     for (const [index, rule] of value.rules.entries()) {
       if (ids.has(rule.id)) {
         context.addIssue({ code: "custom", path: ["rules", index, "id"], message: "duplicate rule id" });
@@ -141,3 +157,4 @@ export type AniConfig = z.infer<typeof configSchema>;
 export type Rule = AniConfig["rules"][number];
 export type ResponseSpec = Rule["response"];
 export type LatencySpec = NonNullable<ResponseSpec["latency"]>;
+export type Command = AniConfig["commands"][number];

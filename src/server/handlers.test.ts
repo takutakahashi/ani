@@ -31,6 +31,10 @@ rules:
       random:
         - { text: alpha, weight: 1 }
         - { text: beta, weight: 1 }
+commands:
+  - id: list-files
+    tool: Bash
+    input: { command: "ls -la" }
 `,
   ".yaml",
 );
@@ -90,6 +94,7 @@ describe("OpenAI-compatible handlers", () => {
     expect(body.choices[0].message.content).toContain("Inputs (all optional):");
     expect(body.choices[0].message.content).toContain("code: HTTP status code from 200 to 599");
     expect(body.choices[0].message.content).toContain("response_text: response body as a JSON string");
+    expect(body.choices[0].message.content).toContain("Usage: tool(command-id)");
     expect(body.choices[0].message.content).toContain(
       'Example: return(code=429, latency=500ms, retry=3, response_text="Try again")',
     );
@@ -103,6 +108,82 @@ describe("OpenAI-compatible handlers", () => {
     expect(response.headers.get("retry-after")).toBe("2");
     expect(response.headers.get("x-ani-rule-id")).toBe("limited");
     expect((await response.json()).error.code).toBe("rate_limit_exceeded");
+  });
+
+  it("invokes a preconfigured command through tool(command-id)", async () => {
+    const response = await handleChatCompletions(
+      request("/v1/chat/completions", {
+        model: "ani-test",
+        messages: [{ role: "user", content: "tool(list-files)" }],
+      }),
+    );
+    const body = await response.json();
+
+    expect(body.choices[0].message.tool_calls[0].function).toEqual({
+      name: "Bash",
+      arguments: JSON.stringify({ command: "ls -la" }),
+    });
+    expect(body.choices[0].finish_reason).toBe("tool_calls");
+  });
+
+  it("does not create a tool call for an unconfigured command id", async () => {
+    const response = await handleChatCompletions(
+      request("/v1/chat/completions", {
+        model: "ani-test",
+        messages: [{ role: "user", content: "tool(rm-everything)" }],
+      }),
+    );
+    const body = await response.json();
+
+    expect(body.choices[0].message.tool_calls).toBeUndefined();
+    expect(body.choices[0].message.content).toContain("Unknown command id: rm-everything");
+    expect(body.choices[0].message.content).toContain("list-files");
+  });
+
+  it("returns a configured Responses API function call", async () => {
+    const response = await handleResponses(request("/v1/responses", { model: "ani-test", input: "tool(list-files)" }));
+    const body = await response.json();
+
+    expect(body.output_text).toBe("");
+    expect(body.output[0]).toMatchObject({
+      type: "function_call",
+      status: "completed",
+      name: "Bash",
+      arguments: JSON.stringify({ command: "ls -la" }),
+    });
+  });
+
+  it("streams a configured Chat Completions tool call", async () => {
+    const response = await handleChatCompletions(
+      request("/v1/chat/completions", {
+        model: "ani-test",
+        messages: [{ role: "user", content: "tool(list-files)" }],
+        stream: true,
+      }),
+    );
+    const frames = (await response.text()).trim().split("\n\n");
+    const toolChunk = JSON.parse(frames[1].slice("data: ".length));
+
+    expect(toolChunk.choices[0].delta.tool_calls[0].function).toEqual({
+      name: "Bash",
+      arguments: JSON.stringify({ command: "ls -la" }),
+    });
+    expect(JSON.parse(frames[2].slice("data: ".length)).choices[0].finish_reason).toBe("tool_calls");
+  });
+
+  it("streams a configured Responses API function call", async () => {
+    const response = await handleResponses(
+      request("/v1/responses", { model: "ani-test", input: "tool(list-files)", stream: true }),
+    );
+    const events = (await response.text()).trim().split("\n\n").map((block) => {
+      const lines = block.split("\n");
+      return { event: lines[0].slice("event: ".length), data: JSON.parse(lines[1].slice("data: ".length)) };
+    });
+
+    expect(events.map(({ event }) => event)).toContain("response.function_call_arguments.delta");
+    expect(events.find(({ event }) => event === "response.function_call_arguments.done")?.data.arguments)
+      .toBe(JSON.stringify({ command: "ls -la" }));
+    expect(events.at(-1)?.data.response.output[0].name).toBe("Bash");
   });
 
   it("makes seeded random responses deterministic", async () => {
@@ -296,6 +377,23 @@ describe("Anthropic-compatible handler", () => {
       "event: message_delta",
       "event: message_stop",
     ]);
+  });
+
+  it("returns and streams a configured Anthropic tool use block", async () => {
+    const makeRequest = (stream: boolean) => anthropicRequest({
+      model: "claude-test",
+      max_tokens: 100,
+      messages: [{ role: "user", content: "tool(list-files)" }],
+      stream,
+    });
+    const body = await (await handleAnthropicMessages(makeRequest(false))).json();
+
+    expect(body.content[0]).toMatchObject({ type: "tool_use", name: "Bash", input: { command: "ls -la" } });
+    expect(body.stop_reason).toBe("tool_use");
+
+    const streamBody = await (await handleAnthropicMessages(makeRequest(true))).text();
+    expect(streamBody).toContain('"type":"input_json_delta"');
+    expect(streamBody).toContain('"stop_reason":"tool_use"');
   });
 
   it("uses Anthropic authentication and error shapes", async () => {
